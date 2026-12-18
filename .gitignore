@@ -1,0 +1,7 @@
+build/
+server.log*
+server.pid
+__pycache__/
+*.gpu
+api.key
+bench/golden/

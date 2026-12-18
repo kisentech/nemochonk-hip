@@ -1,0 +1,687 @@
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <string>
+#include <vector>
+
+#include "nemochonk/server.hpp"
+
+#include "nemochonk/json.hpp"
+
+namespace nemochonk {
+
+namespace {
+
+std::string trim_ws(const std::string & s) {
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    return s.substr(a, b - a);
+}
+
+std::string to_lower_ascii(std::string s) {
+    for (char & c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+bool send_all(int fd, const char * data, size_t len) {
+    size_t sent = 0;
+    while (sent < len) {
+        ssize_t n = ::send(fd, data + sent, len - sent, MSG_NOSIGNAL);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        sent += static_cast<size_t>(n);
+    }
+    return true;
+}
+
+bool send_str(int fd, const std::string & s) {
+    return send_all(fd, s.data(), s.size());
+}
+
+void send_http_json(int fd, int status, const char * status_text, const std::string & body) {
+    char hdr[512];
+    int n = std::snprintf(hdr, sizeof(hdr),
+                          "HTTP/1.1 %d %s\r\n"
+                          "Content-Type: application/json\r\n"
+                          "Content-Length: %zu\r\n"
+                          "Access-Control-Allow-Origin: *\r\n"
+                          "Connection: close\r\n\r\n",
+                          status, status_text, body.size());
+    send_all(fd, hdr, static_cast<size_t>(n));
+    send_str(fd, body);
+}
+
+struct HttpRequest {
+    std::string method;
+    std::string path;
+    std::string authorization;
+    std::string body;
+};
+
+bool read_http_request(int fd, HttpRequest & req) {
+    std::string raw;
+    raw.reserve(4096);
+    char buf[4096];
+    size_t hdr_end = std::string::npos;
+    size_t content_len = 0;
+
+    while (hdr_end == std::string::npos) {
+        ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        raw.append(buf, static_cast<size_t>(n));
+        hdr_end = raw.find("\r\n\r\n");
+        if (raw.size() > 64 * 1024 * 1024) return false;
+    }
+
+    const std::string hdrs = raw.substr(0, hdr_end);
+    size_t line_end = hdrs.find("\r\n");
+    std::string req_line = hdrs.substr(0, line_end);
+    size_t sp1 = req_line.find(' ');
+    size_t sp2 = (sp1 == std::string::npos) ? std::string::npos : req_line.find(' ', sp1 + 1);
+    if (sp1 == std::string::npos || sp2 == std::string::npos) return false;
+    req.method = req_line.substr(0, sp1);
+    req.path   = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
+    size_t qpos = req.path.find('?');
+    if (qpos != std::string::npos) req.path = req.path.substr(0, qpos);
+
+    size_t pos = (line_end == std::string::npos) ? hdrs.size() : line_end + 2;
+    while (pos < hdrs.size()) {
+        size_t next = hdrs.find("\r\n", pos);
+        std::string line = hdrs.substr(pos, (next == std::string::npos) ? std::string::npos : next - pos);
+        pos = (next == std::string::npos) ? hdrs.size() : next + 2;
+        size_t colon = line.find(':');
+        if (colon == std::string::npos) continue;
+        std::string k = to_lower_ascii(trim_ws(line.substr(0, colon)));
+        std::string v = trim_ws(line.substr(colon + 1));
+        if (k == "content-length") content_len = static_cast<size_t>(std::strtoull(v.c_str(), nullptr, 10));
+        else if (k == "authorization") req.authorization = v;
+    }
+
+    size_t body_start = hdr_end + 4;
+    if (raw.size() < body_start + content_len) {
+        size_t need = (body_start + content_len) - raw.size();
+        while (need > 0) {
+            ssize_t n = ::recv(fd, buf, std::min(sizeof(buf), need), 0);
+            if (n <= 0) {
+                if (n < 0 && errno == EINTR) continue;
+                return false;
+            }
+            raw.append(buf, static_cast<size_t>(n));
+            need -= static_cast<size_t>(n);
+        }
+    }
+    req.body = raw.substr(body_start, content_len);
+    return true;
+}
+
+std::string extract_content(const Json * node) {
+    if (!node || node->is_null()) return "";
+    if (node->is_string()) return node->as_string();
+    if (node->is_array()) {
+        std::string out;
+        for (const auto & item : node->as_array()) {
+            if (item.is_string()) out += item.as_string();
+            else if (item.is_object()) {
+                if (auto * t = item.find("text"); t && t->is_string()) out += t->as_string();
+            }
+        }
+        return out;
+    }
+    return node->dump();
+}
+
+std::vector<ChatMessage> parse_chat_messages(const Json & req) {
+    std::vector<ChatMessage> msgs;
+    const Json * arr = req.find("messages");
+    if (!arr || !arr->is_array()) return msgs;
+    for (const auto & item : arr->as_array()) {
+        if (!item.is_object()) continue;
+        ChatMessage m;
+        if (auto * r = item.find("role"); r && r->is_string()) m.role = r->as_string();
+        if (m.role.empty()) continue;
+        m.content = extract_content(item.find("content"));
+        if (auto * rc = item.find("reasoning_content"); rc && rc->is_string()) m.reasoning = rc->as_string();
+        else if (auto * rs = item.find("reasoning"); rs && rs->is_string()) m.reasoning = rs->as_string();
+        if (auto * tcid = item.find("tool_call_id"); tcid && tcid->is_string()) m.tool_call_id = tcid->as_string();
+        if (auto * tcs = item.find("tool_calls"); tcs && tcs->is_array()) {
+            for (const auto & tc_item : tcs->as_array()) {
+                if (!tc_item.is_object()) continue;
+                ChatMessage::ToolCall tc;
+                if (auto * id = tc_item.find("id"); id && id->is_string()) tc.id = id->as_string();
+                const Json * fn  = tc_item.find("function");
+                const Json * src = (fn && fn->is_object()) ? fn : &tc_item;
+                if (auto * nm = src->find("name"); nm && nm->is_string()) tc.name = nm->as_string();
+                if (auto * ag = src->find("arguments")) {
+                    tc.arguments_json = ag->is_string() ? ag->as_string() : ag->dump();
+                }
+                if (!tc.name.empty()) m.tool_calls.push_back(std::move(tc));
+            }
+        }
+        msgs.push_back(std::move(m));
+    }
+    return msgs;
+}
+
+// Stateful ID-level Tekken v15 output parser:
+// Splits [THINK]...[/THINK] -> reasoning, normal text -> content,
+// and [TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json> -> tool_calls.
+struct ParsedOutput {
+    std::string reasoning;
+    std::string content;
+    std::vector<ChatMessage::ToolCall> tool_calls;
+};
+
+struct TekkenStreamParser {
+    enum class State { Content, Thinking, ToolName, ToolCallId, ToolArgs };
+    State state = State::Content;
+    ParsedOutput out;
+    int tc_counter = 0;
+
+    // Feed 1 generated token ID. Writes incremental text delta into delta_reasoning / delta_content.
+    void feed(int32_t id, const TekkenTokenizer & tok,
+              std::string & delta_reasoning, std::string & delta_content) {
+        delta_reasoning.clear();
+        delta_content.clear();
+
+        if (id == TekkenTokenizer::ID_THINK) {
+            state = State::Thinking;
+            return;
+        }
+        if (id == TekkenTokenizer::ID_THINK_END) {
+            state = State::Content;
+            return;
+        }
+        if (id == TekkenTokenizer::ID_TOOL_CALLS) {
+            ChatMessage::ToolCall tc;
+            tc.id = "call_" + std::to_string(++tc_counter);
+            out.tool_calls.push_back(std::move(tc));
+            state = State::ToolName;
+            return;
+        }
+        if (id == TekkenTokenizer::ID_CALL_ID && !out.tool_calls.empty()) {
+            out.tool_calls.back().id.clear();
+            state = State::ToolCallId;
+            return;
+        }
+        if (id == TekkenTokenizer::ID_ARGS && !out.tool_calls.empty()) {
+            state = State::ToolArgs;
+            return;
+        }
+        if (id == TekkenTokenizer::ID_EOS || tok.is_control(id)) {
+            return;
+        }
+
+        std::string piece = tok.decode_token(id, false);
+        switch (state) {
+            case State::Thinking:
+                out.reasoning += piece;
+                delta_reasoning = piece;
+                break;
+            case State::Content:
+                out.content += piece;
+                delta_content = piece;
+                break;
+            case State::ToolName:
+                if (!out.tool_calls.empty()) out.tool_calls.back().name += piece;
+                break;
+            case State::ToolCallId:
+                if (!out.tool_calls.empty()) out.tool_calls.back().id += piece;
+                break;
+            case State::ToolArgs:
+                if (!out.tool_calls.empty()) out.tool_calls.back().arguments_json += piece;
+                break;
+        }
+    }
+};
+
+Json tool_calls_to_json(const std::vector<ChatMessage::ToolCall> & tcs) {
+    Json arr = Json::array();
+    for (size_t i = 0; i < tcs.size(); ++i) {
+        Json fn = Json::object();
+        fn.set("name", trim_ws(tcs[i].name));
+        fn.set("arguments", trim_ws(tcs[i].arguments_json));
+        Json item = Json::object();
+        item.set("index", static_cast<int>(i));
+        item.set("id", tcs[i].id.empty() ? ("call_" + std::to_string(i + 1)) : trim_ws(tcs[i].id));
+        item.set("type", "function");
+        item.set("function", std::move(fn));
+        arr.push_back(std::move(item));
+    }
+    return arr;
+}
+
+} // namespace
+
+bool run_chat_codec_self_test(const TekkenTokenizer & tok) {
+    std::vector<int32_t> sim;
+    sim.push_back(TekkenTokenizer::ID_THINK);
+    auto t1 = tok.encode("Let me check the weather.", false);
+    sim.insert(sim.end(), t1.begin(), t1.end());
+    sim.push_back(TekkenTokenizer::ID_THINK_END);
+    sim.push_back(TekkenTokenizer::ID_TOOL_CALLS);
+    auto t2 = tok.encode("get_weather", false);
+    sim.insert(sim.end(), t2.begin(), t2.end());
+    sim.push_back(TekkenTokenizer::ID_CALL_ID);
+    auto t3 = tok.encode("abc123456", false);
+    sim.insert(sim.end(), t3.begin(), t3.end());
+    sim.push_back(TekkenTokenizer::ID_ARGS);
+    auto t4 = tok.encode("{\"city\":\"Tokyo\"}", false);
+    sim.insert(sim.end(), t4.begin(), t4.end());
+    sim.push_back(TekkenTokenizer::ID_EOS);
+
+    TekkenStreamParser parser;
+    std::string dr, dc;
+    for (int32_t id : sim) parser.feed(id, tok, dr, dc);
+
+    bool ok = (parser.out.reasoning == "Let me check the weather." &&
+               parser.out.content.empty() &&
+               parser.out.tool_calls.size() == 1 &&
+               parser.out.tool_calls[0].name == "get_weather" &&
+               parser.out.tool_calls[0].id == "abc123456" &&
+               parser.out.tool_calls[0].arguments_json == "{\"city\":\"Tokyo\"}");
+    std::printf("  [%s] Tekken v15 chat codec self-test (reasoning + [TOOL_CALLS]/[CALL_ID]/[ARGS])\n",
+                ok ? "PASS" : "FAIL");
+    return ok;
+}
+
+int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const ServerConfig & cfg) {
+    int srv_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (srv_fd < 0) {
+        std::perror("socket");
+        return 1;
+    }
+    int opt = 1;
+    setsockopt(srv_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_port   = htons(static_cast<uint16_t>(cfg.port));
+    if (inet_pton(AF_INET, cfg.host.c_str(), &addr.sin_addr) <= 0) {
+        std::fprintf(stderr, "Invalid host: %s\n", cfg.host.c_str());
+        ::close(srv_fd);
+        return 1;
+    }
+    if (::bind(srv_fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) < 0) {
+        std::perror("bind");
+        ::close(srv_fd);
+        return 1;
+    }
+    if (::listen(srv_fd, 16) < 0) {
+        std::perror("listen");
+        ::close(srv_fd);
+        return 1;
+    }
+
+    std::printf("nemochonk-hip HTTP server listening on http://%s:%d (model=%s)\n",
+                cfg.host.c_str(), cfg.port, cfg.model_name.c_str());
+    std::fflush(stdout);
+
+    // Live prefix state + multi-slot Host RAM conversation cache (up to 4 GiB / 8 checkpoints)
+    // Saves prompt-end checkpoints so multi-turn agent loops (which strip [THINK] or interleave
+    // title requests) still reuse 100% of the previous turn's prompt in ~50 ms instead of re-prefilling!
+    struct CacheSlot {
+        EngineStateSnapshot snap;
+        uint64_t            last_used = 0;
+    };
+    constexpr size_t kMaxCacheBytes = 4ull * 1024 * 1024 * 1024;
+    constexpr size_t kMaxCacheSlots = 8;
+    std::vector<CacheSlot> ram_cache;
+    std::vector<int32_t>   live_tokens;
+    uint64_t req_seq = 0;
+
+    auto is_strict_prefix = [](const std::vector<int32_t> & pref, const std::vector<int32_t> & full) -> bool {
+        if (pref.empty() || pref.size() >= full.size()) return false;
+        return std::memcmp(pref.data(), full.data(), pref.size() * sizeof(int32_t)) == 0;
+    };
+
+    auto save_checkpoint = [&](const std::vector<int32_t> & toks, uint64_t seq) {
+        if (toks.size() < 64 || static_cast<int>(toks.size()) != engine.cur_pos()) return;
+        for (auto & slot : ram_cache) {
+            if (slot.snap.tokens.size() == toks.size() &&
+                std::memcmp(slot.snap.tokens.data(), toks.data(), toks.size() * sizeof(int32_t)) == 0) {
+                slot.last_used = seq;
+                return;
+            }
+        }
+        CacheSlot cs;
+        cs.last_used = seq;
+        if (!engine.save_state(toks, cs.snap)) return;
+        ram_cache.push_back(std::move(cs));
+
+        auto total_bytes = [&]() {
+            size_t sum = 0;
+            for (const auto & s : ram_cache) sum += s.snap.ram_bytes();
+            return sum;
+        };
+        while (ram_cache.size() > 1 && (ram_cache.size() > kMaxCacheSlots || total_bytes() > kMaxCacheBytes)) {
+            auto victim = std::min_element(ram_cache.begin(), ram_cache.end() - 1,
+                                           [](const CacheSlot & a, const CacheSlot & b) { return a.last_used < b.last_used; });
+            ram_cache.erase(victim);
+        }
+    };
+
+    while (true) {
+        sockaddr_in cli_addr {};
+        socklen_t cli_len = sizeof(cli_addr);
+        int cli_fd = ::accept(srv_fd, reinterpret_cast<sockaddr *>(&cli_addr), &cli_len);
+        if (cli_fd < 0) {
+            if (errno == EINTR) continue;
+            continue;
+        }
+
+        HttpRequest req;
+        if (!read_http_request(cli_fd, req)) {
+            ::close(cli_fd);
+            continue;
+        }
+
+        if (req.method == "OPTIONS") {
+            const char * cors =
+                "HTTP/1.1 204 No Content\r\n"
+                "Access-Control-Allow-Origin: *\r\n"
+                "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                "Access-Control-Allow-Headers: Content-Type, Authorization\r\n"
+                "Connection: close\r\n\r\n";
+            send_all(cli_fd, cors, std::strlen(cors));
+            ::close(cli_fd);
+            continue;
+        }
+
+        // /health is auth-exempt
+        if (req.method == "GET" && req.path == "/health") {
+            send_http_json(cli_fd, 200, "OK", "{\"status\":\"ok\"}");
+            ::close(cli_fd);
+            continue;
+        }
+
+        // Bearer auth check
+        if (!cfg.api_key.empty()) {
+            const std::string expected = "Bearer " + cfg.api_key;
+            if (req.authorization != expected) {
+                send_http_json(cli_fd, 401, "Unauthorized", "{\"error\":{\"message\":\"Unauthorized\"}}");
+                ::close(cli_fd);
+                continue;
+            }
+        }
+
+        if (req.method == "GET" && req.path == "/v1/models") {
+            Json m = Json::object();
+            m.set("id", cfg.model_name);
+            m.set("object", "model");
+            m.set("created", static_cast<int64_t>(std::time(nullptr)));
+            m.set("owned_by", "nemochonk-hip");
+            Json data = Json::array();
+            data.push_back(std::move(m));
+            Json root = Json::object();
+            root.set("object", "list");
+            root.set("data", std::move(data));
+            send_http_json(cli_fd, 200, "OK", root.dump());
+            ::close(cli_fd);
+            continue;
+        }
+
+        if (req.method == "POST" && req.path == "/v1/chat/completions") {
+            Json jreq;
+            if (!Json::parse(req.body, jreq) || !jreq.is_object()) {
+                send_http_json(cli_fd, 400, "Bad Request", "{\"error\":{\"message\":\"Invalid JSON\"}}");
+                ::close(cli_fd);
+                continue;
+            }
+
+            auto messages = parse_chat_messages(jreq);
+            ChatFormatOptions fopts;
+            fopts.reasoning_effort = "high"; // NemoChonk default
+            if (auto * re = jreq.find("reasoning_effort"); re && re->is_string()) {
+                fopts.reasoning_effort = re->as_string();
+            }
+            if (auto * tools = jreq.find("tools"); tools && tools->is_array() && !tools->as_array().empty()) {
+                fopts.tools_json = tools->dump();
+            }
+            if (auto * rf = jreq.find("response_format"); rf && rf->is_object()) {
+                if (auto * js = rf->find("json_schema"); js && js->is_object()) {
+                    fopts.json_schema_json = js->dump();
+                }
+            }
+
+            SamplingParams sp; // defaults: temp=1.0, top_p=1.0, min_p=0.005
+            if (auto * v = jreq.find("temperature"); v && v->is_number()) sp.temperature = static_cast<float>(v->as_number());
+            if (auto * v = jreq.find("top_p");       v && v->is_number()) sp.top_p       = static_cast<float>(v->as_number());
+            if (auto * v = jreq.find("min_p");       v && v->is_number()) sp.min_p       = static_cast<float>(v->as_number());
+            if (auto * eb = jreq.find("extra_body"); eb && eb->is_object()) {
+                if (auto * v = eb->find("min_p"); v && v->is_number()) sp.min_p = static_cast<float>(v->as_number());
+            }
+            if (auto * v = jreq.find("seed"); v && v->is_number()) sp.seed = static_cast<uint64_t>(v->as_int());
+            else sp.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (++req_seq * 0x9E3779B97F4A7C15ULL);
+
+            int max_tokens = 2048;
+            if (auto * v = jreq.find("max_completion_tokens"); v && v->is_number()) max_tokens = static_cast<int>(v->as_int());
+            else if (auto * v = jreq.find("max_tokens");       v && v->is_number()) max_tokens = static_cast<int>(v->as_int());
+            const bool stream = jreq.find("stream") && jreq.find("stream")->as_bool(false);
+
+            auto prompt_ids = tokenizer.format_chat(messages, fopts);
+            const int n_prompt = static_cast<int>(prompt_ids.size());
+
+            // Find longest exact prefix match across live GPU state AND multi-slot RAM checkpoints
+            const uint64_t cur_req_id = ++req_seq;
+            int prefix_reuse = 0;
+            double restore_ms = 0.0;
+
+            size_t best_live = is_strict_prefix(live_tokens, prompt_ids) ? live_tokens.size() : 0;
+            int    best_slot = -1;
+            size_t best_slot_len = 0;
+            for (int si = 0; si < static_cast<int>(ram_cache.size()); ++si) {
+                if (is_strict_prefix(ram_cache[si].snap.tokens, prompt_ids)) {
+                    if (ram_cache[si].snap.tokens.size() > best_slot_len) {
+                        best_slot_len = ram_cache[si].snap.tokens.size();
+                        best_slot     = si;
+                    }
+                }
+            }
+
+            if (best_live > 0 && best_live >= best_slot_len) {
+                prefix_reuse = static_cast<int>(best_live);
+            } else if (best_slot >= 0) {
+                auto tr0 = std::chrono::steady_clock::now();
+                if (engine.restore_state(ram_cache[best_slot].snap)) {
+                    restore_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr0).count();
+                    ram_cache[best_slot].last_used = cur_req_id;
+                    live_tokens  = ram_cache[best_slot].snap.tokens;
+                    prefix_reuse = static_cast<int>(best_slot_len);
+                } else {
+                    engine.reset_state();
+                    live_tokens.clear();
+                }
+            } else {
+                engine.reset_state();
+                live_tokens.clear();
+            }
+
+            const bool is_greedy = (sp.temperature <= 0.0f);
+            uint64_t rng = sp.seed;
+            int32_t next_id = 0;
+
+            auto t_pp0 = std::chrono::steady_clock::now();
+            constexpr int kChunk = 256;
+            for (int off = prefix_reuse; off < n_prompt; off += kChunk) {
+                int chunk = std::min(kChunk, n_prompt - off);
+                const bool is_last = (off + chunk >= n_prompt);
+                bool ok = is_last
+                    ? engine.forward_tokens_sample(prompt_ids.data() + off, chunk, sp, rng, next_id)
+                    : engine.forward_tokens(prompt_ids.data() + off, chunk, nullptr, nullptr);
+                if (!ok) {
+                    send_http_json(cli_fd, 500, "Internal Server Error", "{\"error\":{\"message\":\"Prefill failed\"}}");
+                    ::close(cli_fd);
+                    goto next_client;
+                }
+            }
+            live_tokens = prompt_ids;
+            // Save prompt-end checkpoint BEFORE generation so next turn reuses 100% of this prompt even if [THINK] is stripped!
+            save_checkpoint(live_tokens, cur_req_id);
+            auto t_pp1 = std::chrono::steady_clock::now();
+
+            const std::string comp_id = "chatcmpl-nc-" + std::to_string(cur_req_id);
+            const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
+
+            if (stream) {
+                const char * sse_hdr =
+                    "HTTP/1.1 200 OK\r\n"
+                    "Content-Type: text/event-stream\r\n"
+                    "Cache-Control: no-cache\r\n"
+                    "Access-Control-Allow-Origin: *\r\n"
+                    "Connection: close\r\n\r\n";
+                send_all(cli_fd, sse_hdr, std::strlen(sse_hdr));
+            }
+
+            TekkenStreamParser parser;
+            std::string finish_reason = "length";
+            int n_gen = 0;
+            auto t_tg0 = std::chrono::steady_clock::now();
+
+            for (int step = 0; step < max_tokens; ++step) {
+                (void)is_greedy;
+                ++n_gen;
+                if (next_id == TekkenTokenizer::ID_EOS) {
+                    finish_reason = parser.out.tool_calls.empty() ? "stop" : "tool_calls";
+                    break;
+                }
+
+                std::string dr, dc;
+                parser.feed(next_id, tokenizer, dr, dc);
+                if (stream && (!dr.empty() || !dc.empty())) {
+                    Json delta = Json::object();
+                    if (!dr.empty()) {
+                        delta.set("reasoning", dr);
+                        delta.set("reasoning_content", dr);
+                    }
+                    if (!dc.empty()) delta.set("content", dc);
+                    Json ch = Json::object();
+                    ch.set("index", 0);
+                    ch.set("delta", std::move(delta));
+                    ch.set("finish_reason", nullptr);
+                    Json choices = Json::array();
+                    choices.push_back(std::move(ch));
+                    Json chunk = Json::object();
+                    chunk.set("id", comp_id);
+                    chunk.set("object", "chat.completion.chunk");
+                    chunk.set("created", created_ts);
+                    chunk.set("model", cfg.model_name);
+                    chunk.set("choices", std::move(choices));
+                    if (!send_str(cli_fd, "data: " + chunk.dump() + "\n\n")) break;
+                }
+
+                if (step + 1 < max_tokens) {
+                    const int32_t fed_tok = next_id;
+                    if (!engine.forward_tokens_sample(&fed_tok, 1, sp, rng, next_id)) {
+                        break;
+                    }
+                    live_tokens.push_back(fed_tok);
+                }
+            }
+
+            auto t_tg1 = std::chrono::steady_clock::now();
+            // Save post-generation checkpoint as well (if next turn preserves exact generated tokens)
+            save_checkpoint(live_tokens, cur_req_id);
+            double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
+            double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
+            std::printf("[req #%llu] prompt=%d (reused=%d, restore=%.1f ms, pp=%.1f ms) | gen=%d (%.1f ms, %.2f tok/s) | finish=%s\n",
+                        static_cast<unsigned long long>(cur_req_id), n_prompt, prefix_reuse, restore_ms, pp_ms,
+                        n_gen, tg_ms, n_gen > 1 ? (n_gen - 1) / std::max(tg_ms * 1e-3, 1e-6) : 0.0,
+                        finish_reason.c_str());
+            std::fflush(stdout);
+
+            if (stream) {
+                if (!parser.out.tool_calls.empty()) {
+                    Json delta = Json::object();
+                    delta.set("tool_calls", tool_calls_to_json(parser.out.tool_calls));
+                    Json ch = Json::object();
+                    ch.set("index", 0);
+                    ch.set("delta", std::move(delta));
+                    ch.set("finish_reason", nullptr);
+                    Json choices = Json::array();
+                    choices.push_back(std::move(ch));
+                    Json chunk = Json::object();
+                    chunk.set("id", comp_id);
+                    chunk.set("object", "chat.completion.chunk");
+                    chunk.set("created", created_ts);
+                    chunk.set("model", cfg.model_name);
+                    chunk.set("choices", std::move(choices));
+                    send_str(cli_fd, "data: " + chunk.dump() + "\n\n");
+                }
+                Json ch = Json::object();
+                ch.set("index", 0);
+                ch.set("delta", Json::object());
+                ch.set("finish_reason", finish_reason);
+                Json choices = Json::array();
+                choices.push_back(std::move(ch));
+                Json final_chunk = Json::object();
+                final_chunk.set("id", comp_id);
+                final_chunk.set("object", "chat.completion.chunk");
+                final_chunk.set("created", created_ts);
+                final_chunk.set("model", cfg.model_name);
+                final_chunk.set("choices", std::move(choices));
+                send_str(cli_fd, "data: " + final_chunk.dump() + "\n\n");
+                send_str(cli_fd, "data: [DONE]\n\n");
+            } else {
+                Json msg = Json::object();
+                msg.set("role", "assistant");
+                if (!parser.out.reasoning.empty()) {
+                    msg.set("reasoning", parser.out.reasoning);
+                    msg.set("reasoning_content", parser.out.reasoning);
+                }
+                msg.set("content", parser.out.content.empty() && !parser.out.tool_calls.empty() ? Json(nullptr) : Json(parser.out.content));
+                if (!parser.out.tool_calls.empty()) {
+                    msg.set("tool_calls", tool_calls_to_json(parser.out.tool_calls));
+                }
+                Json ch = Json::object();
+                ch.set("index", 0);
+                ch.set("message", std::move(msg));
+                ch.set("finish_reason", finish_reason);
+                Json choices = Json::array();
+                choices.push_back(std::move(ch));
+
+                Json usage = Json::object();
+                usage.set("prompt_tokens", n_prompt);
+                usage.set("completion_tokens", n_gen);
+                usage.set("total_tokens", n_prompt + n_gen);
+
+                Json resp = Json::object();
+                resp.set("id", comp_id);
+                resp.set("object", "chat.completion");
+                resp.set("created", created_ts);
+                resp.set("model", cfg.model_name);
+                resp.set("choices", std::move(choices));
+                resp.set("usage", std::move(usage));
+                send_http_json(cli_fd, 200, "OK", resp.dump());
+            }
+
+            ::close(cli_fd);
+            continue;
+        }
+
+        send_http_json(cli_fd, 404, "Not Found", "{\"error\":{\"message\":\"Not Found\"}}");
+        ::close(cli_fd);
+    next_client:;
+    }
+
+    ::close(srv_fd);
+    return 0;
+}
+
+} // namespace nemochonk

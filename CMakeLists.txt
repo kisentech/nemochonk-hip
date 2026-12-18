@@ -1,0 +1,60 @@
+cmake_minimum_required(VERSION 3.24)
+
+if(NOT DEFINED ROCM_PATH)
+    if(DEFINED ENV{ROCM_PATH})
+        set(ROCM_PATH "$ENV{ROCM_PATH}" CACHE PATH "Path to ROCm installation")
+    elseif(EXISTS "$ENV{HOME}/rocm-10/install/bin/amdclang++")
+        set(ROCM_PATH "$ENV{HOME}/rocm-10/install" CACHE PATH "Path to ROCm installation")
+    else()
+        set(ROCM_PATH "/opt/rocm" CACHE PATH "Path to ROCm installation")
+    endif()
+endif()
+set(CMAKE_PREFIX_PATH "${ROCM_PATH}" ${CMAKE_PREFIX_PATH})
+set(CMAKE_CXX_COMPILER "${ROCM_PATH}/bin/amdclang++" CACHE FILEPATH "" FORCE)
+set(CMAKE_HIP_COMPILER "${ROCM_PATH}/bin/amdclang++" CACHE FILEPATH "" FORCE)
+set(CMAKE_HIP_ARCHITECTURES "gfx1101;gfx1200" CACHE STRING "Target AMD GPU architectures")
+
+project(nemochonk-hip LANGUAGES CXX HIP)
+
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_HIP_STANDARD 20)
+set(CMAKE_HIP_STANDARD_REQUIRED ON)
+set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
+
+find_package(hip REQUIRED)
+
+add_executable(nemochonk-hip
+    src/main.cpp
+    src/json.cpp
+    src/safetensors.cpp
+    src/tokenizer_tekken.cpp
+    src/wtile_mxfp4.cpp
+    src/cpu_moe.cpp
+    src/model.cpp
+    src/engine.cpp
+    src/server.cpp
+    src/kernels/probe.hip
+    src/kernels/wide_residual.hip
+    src/kernels/trunk_gemm.hip
+    src/kernels/gdp_linear_attn.hip
+    src/kernels/dsa_sparse_attn.hip
+    src/kernels/mxfp4_moe.hip
+)
+
+target_include_directories(nemochonk-hip PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR}/include
+    ${ROCM_PATH}/include
+)
+
+target_compile_options(nemochonk-hip PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-O3 -Wall -Wextra -mavx2 -mfma -mf16c>
+    $<$<COMPILE_LANGUAGE:HIP>:-O3 -isystem ${ROCM_PATH}/include>
+)
+
+target_link_libraries(nemochonk-hip PRIVATE hip::host pthread)
+
+set_target_properties(nemochonk-hip PROPERTIES
+    BUILD_RPATH "${ROCM_PATH}/lib"
+    INSTALL_RPATH "${ROCM_PATH}/lib"
+)
