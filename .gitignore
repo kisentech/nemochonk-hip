@@ -5,3 +5,4 @@ __pycache__/
 *.gpu
 api.key
 bench/golden/
+start.local.sh
