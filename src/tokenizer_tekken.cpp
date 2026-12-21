@@ -620,23 +620,16 @@ std::vector<int32_t> TekkenTokenizer::format_chat(const std::vector<ChatMessage>
                 append_text(m.content);
             }
             for (const auto & tc : m.tool_calls) {
+                // Tekken v15 (InstructTokenizerV15 / V13): call_id is NOT tokenized in tool calls.
                 out.push_back(ID_TOOL_CALLS);
                 append_text(tc.name);
-                if (!tc.id.empty()) {
-                    out.push_back(ID_CALL_ID);
-                    append_text(tc.id);
-                }
                 out.push_back(ID_ARGS);
                 append_text(tc.arguments_json);
             }
             out.push_back(ID_EOS);
         } else if (m.role == "tool") {
+            // Tekken v15 (InstructTokenizerV15 / V13): call_id / [TOOL_CONTENT] are NOT tokenized in tool results.
             out.push_back(ID_TOOL_RESULTS);
-            if (!m.tool_call_id.empty()) {
-                out.push_back(ID_CALL_ID);
-                append_text(m.tool_call_id);
-                out.push_back(ID_TOOL_CONTENT);
-            }
             append_text(m.content);
             out.push_back(ID_TOOL_RESULTS_END);
         }

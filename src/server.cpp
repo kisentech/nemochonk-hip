@@ -179,6 +179,46 @@ std::vector<ChatMessage> parse_chat_messages(const Json & req) {
     return msgs;
 }
 
+// Generate a unique 9-character base62 call_id (Mistral / Tekken v15 convention)
+std::string make_call_id() {
+    static constexpr char kAlphabet[] =
+        "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    static uint64_t state = static_cast<uint64_t>(
+        std::chrono::steady_clock::now().time_since_epoch().count()) ^ 0x9E3779B97F4A7C15ULL;
+    uint64_t z = (state += 0x9E3779B97F4A7C15ULL);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBULL;
+    z = z ^ (z >> 31);
+    std::string id(9, '0');
+    for (int i = 0; i < 9; ++i) {
+        id[i] = kAlphabet[z % 62];
+        z /= 62;
+    }
+    return id;
+}
+
+bool is_alnum_ascii(const std::string & s) {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (!std::isalnum(c)) return false;
+    }
+    return true;
+}
+
+std::vector<std::string> extract_tool_names(const Json * tools) {
+    std::vector<std::string> names;
+    if (!tools || !tools->is_array()) return names;
+    for (const auto & item : tools->as_array()) {
+        if (!item.is_object()) continue;
+        const Json * fn  = item.find("function");
+        const Json * src = (fn && fn->is_object()) ? fn : &item;
+        if (auto * nm = src->find("name"); nm && nm->is_string() && !nm->as_string().empty()) {
+            names.push_back(nm->as_string());
+        }
+    }
+    return names;
+}
+
 // Stateful ID-level Tekken v15 output parser:
 // Splits [THINK]...[/THINK] -> reasoning, normal text -> content,
 // and [TOOL_CALLS]<name>([CALL_ID]<id>)?[ARGS]<json> -> tool_calls.
@@ -192,7 +232,7 @@ struct TekkenStreamParser {
     enum class State { Content, Thinking, ToolName, ToolCallId, ToolArgs };
     State state = State::Content;
     ParsedOutput out;
-    int tc_counter = 0;
+    int saw_call_id_tokens = 0;
 
     // Feed 1 generated token ID. Writes incremental text delta into delta_reasoning / delta_content.
     void feed(int32_t id, const TekkenTokenizer & tok,
@@ -210,12 +250,13 @@ struct TekkenStreamParser {
         }
         if (id == TekkenTokenizer::ID_TOOL_CALLS) {
             ChatMessage::ToolCall tc;
-            tc.id = "call_" + std::to_string(++tc_counter);
+            tc.id = make_call_id();
             out.tool_calls.push_back(std::move(tc));
             state = State::ToolName;
             return;
         }
         if (id == TekkenTokenizer::ID_CALL_ID && !out.tool_calls.empty()) {
+            ++saw_call_id_tokens;
             out.tool_calls.back().id.clear();
             state = State::ToolCallId;
             return;
@@ -251,6 +292,74 @@ struct TekkenStreamParser {
     }
 };
 
+// Sanitize parsed tool calls against declared tool names:
+// - Handles literal "[CALL_ID]" text leaked into tool name
+// - Recovers tool names where a call_id suffix (e.g. "nocall_1", "call_1", or 9-char alnum ID)
+//   was glued onto a known tool name because the model omitted the [CALL_ID] special token.
+// Returns number of repaired tool calls.
+int sanitize_tool_calls(std::vector<ChatMessage::ToolCall> & tcs,
+                        const std::vector<std::string> & allowed_names,
+                        bool log_repairs = true) {
+    int repaired = 0;
+    for (auto & tc : tcs) {
+        tc.name = trim_ws(tc.name);
+        tc.id   = trim_ws(tc.id);
+        tc.arguments_json = trim_ws(tc.arguments_json);
+
+        // 1. Literal "[CALL_ID]" leaked as plain text into tool name
+        if (size_t pos = tc.name.find("[CALL_ID]"); pos != std::string::npos) {
+            std::string raw = tc.name;
+            std::string leaked_id = trim_ws(tc.name.substr(pos + 9));
+            tc.name = trim_ws(tc.name.substr(0, pos));
+            if (!leaked_id.empty()) tc.id = leaked_id;
+            ++repaired;
+            if (log_repairs) {
+                std::fprintf(stderr, "[tool_call] repaired literal [CALL_ID] in name: '%s' -> name='%s' id='%s'\n",
+                             raw.c_str(), tc.name.c_str(), tc.id.c_str());
+            }
+        }
+
+        if (tc.id.empty()) tc.id = make_call_id();
+
+        if (allowed_names.empty()) continue;
+        bool exact = std::find(allowed_names.begin(), allowed_names.end(), tc.name) != allowed_names.end();
+        if (exact) continue;
+
+        // 2. Longest-prefix match against declared tool names for glued call_id suffixes
+        std::string best_prefix;
+        for (const auto & known : allowed_names) {
+            if (tc.name.size() > known.size() &&
+                tc.name.compare(0, known.size(), known) == 0 &&
+                known.size() > best_prefix.size()) {
+                best_prefix = known;
+            }
+        }
+        if (!best_prefix.empty()) {
+            const std::string suffix = tc.name.substr(best_prefix.size());
+            const bool looks_like_glued_call_id =
+                (suffix.find("call_") != std::string::npos) ||
+                (suffix.size() == 9 && is_alnum_ascii(suffix)) ||
+                (!suffix.empty() && std::isspace(static_cast<unsigned char>(suffix[0])));
+            if (looks_like_glued_call_id) {
+                std::string raw = tc.name;
+                tc.name = best_prefix;
+                ++repaired;
+                if (log_repairs) {
+                    std::fprintf(stderr, "[tool_call] repaired glued call_id in name: '%s' -> '%s' (suffix='%s')\n",
+                                 raw.c_str(), tc.name.c_str(), suffix.c_str());
+                }
+            } else if (log_repairs) {
+                std::fprintf(stderr, "[tool_call] warning: unknown tool name '%s' (not in %zu declared tools)\n",
+                             tc.name.c_str(), allowed_names.size());
+            }
+        } else if (log_repairs) {
+            std::fprintf(stderr, "[tool_call] warning: unknown tool name '%s' (not in %zu declared tools)\n",
+                         tc.name.c_str(), allowed_names.size());
+        }
+    }
+    return repaired;
+}
+
 Json tool_calls_to_json(const std::vector<ChatMessage::ToolCall> & tcs) {
     Json arr = Json::array();
     for (size_t i = 0; i < tcs.size(); ++i) {
@@ -259,7 +368,7 @@ Json tool_calls_to_json(const std::vector<ChatMessage::ToolCall> & tcs) {
         fn.set("arguments", trim_ws(tcs[i].arguments_json));
         Json item = Json::object();
         item.set("index", static_cast<int>(i));
-        item.set("id", tcs[i].id.empty() ? ("call_" + std::to_string(i + 1)) : trim_ws(tcs[i].id));
+        item.set("id", tcs[i].id.empty() ? make_call_id() : trim_ws(tcs[i].id));
         item.set("type", "function");
         item.set("function", std::move(fn));
         arr.push_back(std::move(item));
@@ -296,7 +405,27 @@ bool run_chat_codec_self_test(const TekkenTokenizer & tok) {
                parser.out.tool_calls[0].name == "get_weather" &&
                parser.out.tool_calls[0].id == "abc123456" &&
                parser.out.tool_calls[0].arguments_json == "{\"city\":\"Tokyo\"}");
-    std::printf("  [%s] Tekken v15 chat codec self-test (reasoning + [TOOL_CALLS]/[CALL_ID]/[ARGS])\n",
+
+    // Also verify unique 9-char alnum call_ids & glued call_id name recovery
+    std::string id1 = make_call_id();
+    std::string id2 = make_call_id();
+    ok = ok && (id1.size() == 9 && is_alnum_ascii(id1) &&
+                id2.size() == 9 && is_alnum_ascii(id2) && id1 != id2);
+
+    std::vector<ChatMessage::ToolCall> dirty = {
+        {"", "readnocall_1", "{\"path\":\"a.cpp\"}"},
+        {"", "read[CALL_ID]xyz987654", "{\"path\":\"b.cpp\"}"},
+        {"", "reada9Kx3mP2q", "{\"path\":\"c.cpp\"}"},
+        {"", "read_file", "{\"path\":\"d.cpp\"}"},
+    };
+    int rep = sanitize_tool_calls(dirty, {"read", "read_file"}, false);
+    ok = ok && (rep == 3 &&
+                dirty[0].name == "read" && dirty[0].id.size() == 9 &&
+                dirty[1].name == "read" && dirty[1].id == "xyz987654" &&
+                dirty[2].name == "read" && dirty[2].id.size() == 9 &&
+                dirty[3].name == "read_file");
+
+    std::printf("  [%s] Tekken v15 chat codec self-test (reasoning + [TOOL_CALLS]/[CALL_ID]/[ARGS] + call_id recovery)\n",
                 ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -451,8 +580,10 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
             if (auto * re = jreq.find("reasoning_effort"); re && re->is_string()) {
                 fopts.reasoning_effort = re->as_string();
             }
+            std::vector<std::string> allowed_tool_names;
             if (auto * tools = jreq.find("tools"); tools && tools->is_array() && !tools->as_array().empty()) {
                 fopts.tools_json = tools->dump();
+                allowed_tool_names = extract_tool_names(tools);
             }
             if (auto * rf = jreq.find("response_format"); rf && rf->is_object()) {
                 if (auto * js = rf->find("json_schema"); js && js->is_object()) {
@@ -517,28 +648,11 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
             uint64_t rng = sp.seed;
             int32_t next_id = 0;
 
-            auto t_pp0 = std::chrono::steady_clock::now();
-            constexpr int kChunk = 256;
-            for (int off = prefix_reuse; off < n_prompt; off += kChunk) {
-                int chunk = std::min(kChunk, n_prompt - off);
-                const bool is_last = (off + chunk >= n_prompt);
-                bool ok = is_last
-                    ? engine.forward_tokens_sample(prompt_ids.data() + off, chunk, sp, rng, next_id)
-                    : engine.forward_tokens(prompt_ids.data() + off, chunk, nullptr, nullptr);
-                if (!ok) {
-                    send_http_json(cli_fd, 500, "Internal Server Error", "{\"error\":{\"message\":\"Prefill failed\"}}");
-                    ::close(cli_fd);
-                    goto next_client;
-                }
-            }
-            live_tokens = prompt_ids;
-            // Save prompt-end checkpoint BEFORE generation so next turn reuses 100% of this prompt even if [THINK] is stripped!
-            save_checkpoint(live_tokens, cur_req_id);
-            auto t_pp1 = std::chrono::steady_clock::now();
-
             const std::string comp_id = "chatcmpl-nc-" + std::to_string(cur_req_id);
             const int64_t created_ts  = static_cast<int64_t>(std::time(nullptr));
 
+            // For SSE streaming, send HTTP 200 headers BEFORE prefill so long prefills can
+            // emit `: keepalive` comments and avoid client read/header timeouts.
             if (stream) {
                 const char * sse_hdr =
                     "HTTP/1.1 200 OK\r\n"
@@ -546,8 +660,64 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
                     "Cache-Control: no-cache\r\n"
                     "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n";
-                send_all(cli_fd, sse_hdr, std::strlen(sse_hdr));
+                if (!send_all(cli_fd, sse_hdr, std::strlen(sse_hdr))) {
+                    ::close(cli_fd);
+                    goto next_client;
+                }
             }
+
+            auto t_pp0 = std::chrono::steady_clock::now();
+            auto last_ka = t_pp0;
+            constexpr int kChunk = 256;
+            // Prefill all prompt tokens EXCEPT the final token first, then save the (n_prompt - 1)
+            // checkpoint so both identical retries (n_prompt) and next-turn extensions (> n_prompt)
+            // hit the prefix cache via strict-prefix matching.
+            const int prefill_end = std::max(prefix_reuse, n_prompt - 1);
+            for (int off = prefix_reuse; off < prefill_end; off += kChunk) {
+                int chunk = std::min(kChunk, prefill_end - off);
+                if (!engine.forward_tokens(prompt_ids.data() + off, chunk, nullptr, nullptr)) {
+                    if (stream) {
+                        send_str(cli_fd, "data: {\"error\":{\"message\":\"Prefill failed\"}}\n\ndata: [DONE]\n\n");
+                    } else {
+                        send_http_json(cli_fd, 500, "Internal Server Error", "{\"error\":{\"message\":\"Prefill failed\"}}");
+                    }
+                    ::close(cli_fd);
+                    goto next_client;
+                }
+                if (stream) {
+                    auto now = std::chrono::steady_clock::now();
+                    if (std::chrono::duration<double>(now - last_ka).count() >= 5.0) {
+                        last_ka = now;
+                        if (!send_str(cli_fd, ": keepalive\n\n")) {
+                            live_tokens.assign(prompt_ids.begin(), prompt_ids.begin() + off + chunk);
+                            save_checkpoint(live_tokens, cur_req_id);
+                            std::printf("[req #%llu] client disconnected during prefill at %d/%d tokens (checkpoint saved)\n",
+                                        static_cast<unsigned long long>(cur_req_id), off + chunk, n_prompt);
+                            std::fflush(stdout);
+                            ::close(cli_fd);
+                            goto next_client;
+                        }
+                    }
+                }
+            }
+            if (prefill_end > 0) {
+                live_tokens.assign(prompt_ids.begin(), prompt_ids.begin() + prefill_end);
+                // Save (n_prompt - 1) checkpoint BEFORE the final prompt token & generation
+                save_checkpoint(live_tokens, cur_req_id);
+            }
+            if (n_prompt > 0) {
+                if (!engine.forward_tokens_sample(&prompt_ids[n_prompt - 1], 1, sp, rng, next_id)) {
+                    if (stream) {
+                        send_str(cli_fd, "data: {\"error\":{\"message\":\"Prefill failed\"}}\n\ndata: [DONE]\n\n");
+                    } else {
+                        send_http_json(cli_fd, 500, "Internal Server Error", "{\"error\":{\"message\":\"Prefill failed\"}}");
+                    }
+                    ::close(cli_fd);
+                    goto next_client;
+                }
+            }
+            live_tokens = prompt_ids;
+            auto t_pp1 = std::chrono::steady_clock::now();
 
             TekkenStreamParser parser;
             std::string finish_reason = "length";
@@ -598,12 +768,21 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
             auto t_tg1 = std::chrono::steady_clock::now();
             // Save post-generation checkpoint as well (if next turn preserves exact generated tokens)
             save_checkpoint(live_tokens, cur_req_id);
+            int tc_repaired = 0;
+            if (!parser.out.tool_calls.empty()) {
+                tc_repaired = sanitize_tool_calls(parser.out.tool_calls, allowed_tool_names, true);
+            }
             double pp_ms = std::chrono::duration<double, std::milli>(t_pp1 - t_pp0).count();
             double tg_ms = std::chrono::duration<double, std::milli>(t_tg1 - t_tg0).count();
-            std::printf("[req #%llu] prompt=%d (reused=%d, restore=%.1f ms, pp=%.1f ms) | gen=%d (%.1f ms, %.2f tok/s) | finish=%s\n",
+            std::printf("[req #%llu] prompt=%d (reused=%d, restore=%.1f ms, pp=%.1f ms) | gen=%d (%.1f ms, %.2f tok/s) | finish=%s",
                         static_cast<unsigned long long>(cur_req_id), n_prompt, prefix_reuse, restore_ms, pp_ms,
                         n_gen, tg_ms, n_gen > 1 ? (n_gen - 1) / std::max(tg_ms * 1e-3, 1e-6) : 0.0,
                         finish_reason.c_str());
+            if (!parser.out.tool_calls.empty()) {
+                std::printf(" | tools=%zu (call_id_tok=%d, repaired=%d)",
+                            parser.out.tool_calls.size(), parser.saw_call_id_tokens, tc_repaired);
+            }
+            std::printf("\n");
             std::fflush(stdout);
 
             if (stream) {

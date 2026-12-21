@@ -176,7 +176,7 @@
   - `17: [SYSTEM_PROMPT]`, `18: [/SYSTEM_PROMPT]`, `19: [TOOL_CONTENT]`
   - `32: [ARGS]`, `33: [CALL_ID]`, `34: [THINK]` (`is_control=false`), `35: [/THINK]` (`is_control=false`)
   - `36: [MODEL_SETTINGS]`, `37: [/MODEL_SETTINGS]`
-- チャットテンプレート順序:
-  - `<s>` + (optional `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`) + (optional `[AVAILABLE_TOOLS]<json>[/AVAILABLE_TOOLS]`) + (optional `[MODEL_SETTINGS]<json>[/MODEL_SETTINGS]` を最初の `[INST]` 直前に配置。`reasoning_effort` は `"low"|"high"|"max"`, default `"high"`) + `[INST]...[/INST]` + assistant 応答（`[THINK]...[/THINK]` + content / `[TOOL_CALLS]<name>[CALL_ID]<id>[ARGS]<json>`）+ `</s>`。
-- ツール応答: `[TOOL_RESULTS][CALL_ID]<id>[TOOL_CONTENT]<content>[/TOOL_RESULTS]`（または `[TOOL_RESULTS]<content>[/TOOL_RESULTS]`）。
+- チャットテンプレート順序（公式 `InstructTokenizerV15` / `V13` 準拠: `call_id` はツール呼び出し・結果のどちらにもトークン化しない）:
+  - `<s>` + (optional `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]`) + (optional `[AVAILABLE_TOOLS]<json>[/AVAILABLE_TOOLS]`) + (optional `[MODEL_SETTINGS]<json>[/MODEL_SETTINGS]` を最初の `[INST]` 直前に配置。`reasoning_effort` は `"low"|"high"|"max"`, default `"high"`) + `[INST]...[/INST]` + assistant 応答（`[THINK]...[/THINK]` + content / `[TOOL_CALLS]<name>[ARGS]<json>`）+ `</s>`。
+- ツール応答: `[TOOL_RESULTS]<content>[/TOOL_RESULTS]`（`[CALL_ID]` / `[TOOL_CONTENT]` は V13 以降では使用しない）。
 - 推奨サンプリング: `temperature = 1.0`, `top_p = 1.0`, `min_p = 0.005`, `reasoning_effort = "high"`。
