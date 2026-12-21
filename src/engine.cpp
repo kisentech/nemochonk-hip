@@ -1399,8 +1399,17 @@ bool Engine::forward_tokens(const int32_t * tokens, int T, float * out_logits, i
         }
     }
 
-    // Keep MTP KV cache aligned across prefill chunks when MTP is loaded
+    // Keep MTP KV cache aligned across prefill chunks when MTP is loaded.
+    // Stage rt.norm[0..T-1] into rt.streams (unused after final readout and untouched by run_mtp_dual)
+    // because run_mtp_dual overwrites rt.norm[0..T_mtp-1], which would otherwise clobber row 0
+    // (needed by the T > 1 alignment call) and row T-1 when T == 1 (needed by main_h_cur).
     if (has_mtp() && dual_gpu_) {
+        for (int d = 0; d < 2; ++d) {
+            HIP_CHECK(hipSetDevice(d));
+            HIP_CHECK(hipMemcpyAsync(rt_[d].streams, rt_[d].norm,
+                                     static_cast<size_t>(T) * D * sizeof(uint16_t),
+                                     hipMemcpyDeviceToDevice, rt_[d].stream));
+        }
         if (prev_pos > 0 && mtp_pos_ < prev_pos) {
             // Pair tokens[0] with previous chunk's last hidden state (main_h_cur)
             const uint16_t * h_prev[2] = {rt_[0].main_h_cur, rt_[1].main_h_cur};
@@ -1408,14 +1417,14 @@ bool Engine::forward_tokens(const int32_t * tokens, int T, float * out_logits, i
             ++mtp_pos_;
         }
         if (T > 1) {
-            const uint16_t * h_chunk[2] = {rt_[0].norm, rt_[1].norm};
+            const uint16_t * h_chunk[2] = {rt_[0].streams, rt_[1].streams};
             run_mtp_dual(tokens + 1, h_chunk, T - 1, mtp_pos_, false, nullptr);
             mtp_pos_ += (T - 1);
         }
         for (int d = 0; d < 2; ++d) {
             HIP_CHECK(hipSetDevice(d));
             HIP_CHECK(hipMemcpyAsync(rt_[d].main_h_cur,
-                                     rt_[d].norm + static_cast<size_t>(T - 1) * D,
+                                     rt_[d].streams + static_cast<size_t>(T - 1) * D,
                                      D * sizeof(uint16_t), hipMemcpyDeviceToDevice, rt_[d].stream));
         }
     }
