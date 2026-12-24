@@ -39,11 +39,11 @@ void print_usage(const char * prog) {
         "  --port <n>                Server port (default: 8080)\n"
         "  --api-key-file <path>     Path to API key file (e.g., ../api.key)\n"
         "  --prompt <text>           User prompt text\n"
-        "  --max-tokens <n>          Max tokens to generate (default: 128)\n"
+        "  --max-tokens <n>          Max tokens to generate (default: 128 for --chat, 8192 for --serve)\n"
         "  --temp <f>                Sampling temperature (default: 1.0, 0 for greedy)\n"
         "  --top-p <f>               top_p (default: 1.0)\n"
         "  --min-p <f>               min_p (default: 0.005)\n"
-        "  --reasoning-effort <s>    low | high | max (default: high)\n"
+        "  --reasoning-effort <s>    low | high | max (default: low for --chat, high for --serve)\n"
         "  --determinism-test        Run greedy generation twice and assert 0/N token mismatch\n"
         "  --routing-stats           Measure 4-token unique expert union for MTP analysis\n"
         "  --mtp                     Enable native 3-token MTP (mtp_layers.0, opt-in)\n"
@@ -663,6 +663,7 @@ int main(int argc, char ** argv) {
     bool do_routing        = false;
     bool enable_mtp        = false;
     ServerConfig scfg;
+    apply_server_config_env(scfg);
     SamplingParams sp;
 
     for (int i = 1; i < argc; ++i) {
@@ -680,14 +681,19 @@ int main(int argc, char ** argv) {
             prompt = argv[++i];
         } else if (arg == "--max-tokens" && i + 1 < argc) {
             max_tokens = std::atoi(argv[++i]);
+            if (max_tokens > 0) scfg.default_max_tokens = max_tokens;
         } else if (arg == "--temp" && i + 1 < argc) {
             sp.temperature = std::strtof(argv[++i], nullptr);
+            scfg.default_temperature = sp.temperature;
         } else if (arg == "--top-p" && i + 1 < argc) {
             sp.top_p = std::strtof(argv[++i], nullptr);
+            scfg.default_top_p = sp.top_p;
         } else if (arg == "--min-p" && i + 1 < argc) {
             sp.min_p = std::strtof(argv[++i], nullptr);
+            scfg.default_min_p = sp.min_p;
         } else if (arg == "--reasoning-effort" && i + 1 < argc) {
             effort = argv[++i];
+            scfg.default_reasoning_effort = effort;
         } else if (arg == "--probe") {
             do_probe = true;
         } else if (arg == "--self-test") {

@@ -7,6 +7,7 @@
 #include <cctype>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -376,7 +377,53 @@ Json tool_calls_to_json(const std::vector<ChatMessage::ToolCall> & tcs) {
     return arr;
 }
 
+bool parse_env_float(const char * name, float & out, float min_val, float max_val, bool min_inclusive) {
+    const char * raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') return false;
+    char * end = nullptr;
+    errno = 0;
+    float v = std::strtof(raw, &end);
+    while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    const bool ok_min = min_inclusive ? (v >= min_val) : (v > min_val);
+    if (errno != 0 || end == raw || (end && *end != '\0') || !std::isfinite(v) || !ok_min || v > max_val) {
+        std::fprintf(stderr, "[server] warning: ignoring invalid %s='%s'\n", name, raw);
+        return false;
+    }
+    out = v;
+    return true;
+}
+
+bool parse_env_int(const char * name, int & out, int min_val) {
+    const char * raw = std::getenv(name);
+    if (!raw || raw[0] == '\0') return false;
+    char * end = nullptr;
+    errno = 0;
+    long v = std::strtol(raw, &end, 10);
+    while (end && *end && std::isspace(static_cast<unsigned char>(*end))) ++end;
+    if (errno != 0 || end == raw || (end && *end != '\0') || v < min_val || v > 10000000L) {
+        std::fprintf(stderr, "[server] warning: ignoring invalid %s='%s'\n", name, raw);
+        return false;
+    }
+    out = static_cast<int>(v);
+    return true;
+}
+
 } // namespace
+
+void apply_server_config_env(ServerConfig & cfg) {
+    parse_env_float("NEMOCHONK_DEFAULT_TEMP",       cfg.default_temperature, 0.0f, 100.0f, true);
+    parse_env_float("NEMOCHONK_DEFAULT_TOP_P",      cfg.default_top_p,       0.0f, 1.0f,   false);
+    parse_env_float("NEMOCHONK_DEFAULT_MIN_P",      cfg.default_min_p,       0.0f, 1.0f,   true);
+    parse_env_int  ("NEMOCHONK_DEFAULT_MAX_TOKENS", cfg.default_max_tokens,  1);
+    if (const char * raw = std::getenv("NEMOCHONK_DEFAULT_REASONING_EFFORT")) {
+        std::string v = trim_ws(raw);
+        if (!v.empty() && v != "low" && v != "high" && v != "max") {
+            std::fprintf(stderr, "[server] warning: unusual NEMOCHONK_DEFAULT_REASONING_EFFORT='%s' (expected low|high|max or empty)\n",
+                         v.c_str());
+        }
+        cfg.default_reasoning_effort = v;
+    }
+}
 
 bool run_chat_codec_self_test(const TekkenTokenizer & tok) {
     std::vector<int32_t> sim;
@@ -458,8 +505,11 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
         return 1;
     }
 
-    std::printf("nemochonk-hip HTTP server listening on http://%s:%d (model=%s)\n",
-                cfg.host.c_str(), cfg.port, cfg.model_name.c_str());
+    std::printf("nemochonk-hip HTTP server listening on http://%s:%d (model=%s, defaults: temp=%.3g top_p=%.3g min_p=%.4g max_tokens=%d reasoning_effort=%s)\n",
+                cfg.host.c_str(), cfg.port, cfg.model_name.c_str(),
+                cfg.default_temperature, cfg.default_top_p, cfg.default_min_p,
+                cfg.default_max_tokens,
+                cfg.default_reasoning_effort.empty() ? "(none)" : cfg.default_reasoning_effort.c_str());
     std::fflush(stdout);
 
     // Live prefix state + multi-slot Host RAM conversation cache (up to 4 GiB / 8 checkpoints)
@@ -576,7 +626,7 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
 
             auto messages = parse_chat_messages(jreq);
             ChatFormatOptions fopts;
-            fopts.reasoning_effort = "high"; // NemoChonk default
+            fopts.reasoning_effort = cfg.default_reasoning_effort;
             if (auto * re = jreq.find("reasoning_effort"); re && re->is_string()) {
                 fopts.reasoning_effort = re->as_string();
             }
@@ -591,7 +641,10 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
                 }
             }
 
-            SamplingParams sp; // defaults: temp=1.0, top_p=1.0, min_p=0.005
+            SamplingParams sp;
+            sp.temperature = cfg.default_temperature;
+            sp.top_p       = cfg.default_top_p;
+            sp.min_p       = cfg.default_min_p;
             if (auto * v = jreq.find("temperature"); v && v->is_number()) sp.temperature = static_cast<float>(v->as_number());
             if (auto * v = jreq.find("top_p");       v && v->is_number()) sp.top_p       = static_cast<float>(v->as_number());
             if (auto * v = jreq.find("min_p");       v && v->is_number()) sp.min_p       = static_cast<float>(v->as_number());
@@ -601,7 +654,7 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
             if (auto * v = jreq.find("seed"); v && v->is_number()) sp.seed = static_cast<uint64_t>(v->as_int());
             else sp.seed = static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count()) ^ (++req_seq * 0x9E3779B97F4A7C15ULL);
 
-            int max_tokens = 2048;
+            int max_tokens = cfg.default_max_tokens;
             if (auto * v = jreq.find("max_completion_tokens"); v && v->is_number()) max_tokens = static_cast<int>(v->as_int());
             else if (auto * v = jreq.find("max_tokens");       v && v->is_number()) max_tokens = static_cast<int>(v->as_int());
             const bool stream = jreq.find("stream") && jreq.find("stream")->as_bool(false);

@@ -38,6 +38,16 @@ export MODEL_DIR=/path/to/NemoChonk-Nano-95B-A7B-Preview
 ./stop.sh           # 停止
 ```
 
+サーバ既定パラメータ（リクエスト JSON で省略された値）は環境変数または `--serve` 時の CLI オプション（`--temp`, `--top-p`, `--min-p`, `--max-tokens`, `--reasoning-effort`）で上書きできます（優先順位: リクエスト JSON > CLI オプション > 環境変数 > 組み込み既定値）。
+
+| 環境変数 | 既定値 | 説明 |
+|---|---:|---|
+| `NEMOCHONK_DEFAULT_TEMP` | `1.0` | サーバ既定の `temperature` |
+| `NEMOCHONK_DEFAULT_TOP_P` | `1.0` | サーバ既定の `top_p` |
+| `NEMOCHONK_DEFAULT_MIN_P` | `0.005` | サーバ既定の `min_p` |
+| `NEMOCHONK_DEFAULT_MAX_TOKENS` | `8192` | サーバ既定の `max_tokens` |
+| `NEMOCHONK_DEFAULT_REASONING_EFFORT` | `high` | サーバ既定の `reasoning_effort`（`low` / `high` / `max` / 空文字） |
+
 ## 検証・ベンチマークコマンド
 
 ```bash

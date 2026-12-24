@@ -99,6 +99,11 @@ NEMOCHONK_PROFILE=1 ./build/nemochonk-hip --model "$MODEL_DIR" \
 | `NEMOCHONK_LM_HEAD_FP8` | `1` | Pack LM head to FP8 (`0` for BF16) |
 | `NEMOCHONK_GDP_FP8` | `1` | Pack GDP projections to FP8 (`0` for BF16) |
 | `NEMOCHONK_MOE_PROJ_FP8` | `1` | Pack MoE `down_proj`/`up_proj` to FP8 (`0` for BF16) |
+| `NEMOCHONK_DEFAULT_TEMP` | `1.0` | Server default `temperature` when omitted in request |
+| `NEMOCHONK_DEFAULT_TOP_P` | `1.0` | Server default `top_p` when omitted in request |
+| `NEMOCHONK_DEFAULT_MIN_P` | `0.005` | Server default `min_p` when omitted in request |
+| `NEMOCHONK_DEFAULT_MAX_TOKENS` | `8192` | Server default `max_tokens` when omitted in request |
+| `NEMOCHONK_DEFAULT_REASONING_EFFORT` | `high` | Server default `reasoning_effort` (`low`, `high`, `max`, or empty) |
 | `NEMOCHONK_PROFILE` | `0` | Print decode & prefill stage breakdown at exit |
 
 ## License
