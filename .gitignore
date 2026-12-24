@@ -6,3 +6,4 @@ __pycache__/
 api.key
 bench/golden/
 start.local.sh
+PLAN-SPEED.md
