@@ -18,6 +18,7 @@
 #include "nemochonk/server.hpp"
 
 #include "nemochonk/json.hpp"
+#include "web_ui_html.hpp"
 
 namespace nemochonk {
 
@@ -64,6 +65,19 @@ void send_http_json(int fd, int status, const char * status_text, const std::str
                           status, status_text, body.size());
     send_all(fd, hdr, static_cast<size_t>(n));
     send_str(fd, body);
+}
+
+void send_http_html(int fd, const unsigned char * data, size_t len) {
+    char hdr[512];
+    int n = std::snprintf(hdr, sizeof(hdr),
+                          "HTTP/1.1 200 OK\r\n"
+                          "Content-Type: text/html; charset=utf-8\r\n"
+                          "Content-Length: %zu\r\n"
+                          "Cache-Control: no-cache\r\n"
+                          "Connection: close\r\n\r\n",
+                          len);
+    send_all(fd, hdr, static_cast<size_t>(n));
+    send_all(fd, reinterpret_cast<const char *>(data), len);
 }
 
 struct HttpRequest {
@@ -229,27 +243,90 @@ struct ParsedOutput {
     std::vector<ChatMessage::ToolCall> tool_calls;
 };
 
+// Extract the longest prefix of `buf` that ends on a complete UTF-8 codepoint boundary,
+// leaving only a valid incomplete trailing UTF-8 sequence (1..3 bytes) in `buf`.
+// Any genuinely invalid byte sequence is emitted immediately so streaming never stalls.
+std::string extract_complete_utf8(std::string & buf) {
+    size_t i = 0;
+    const size_t n = buf.size();
+    while (i < n) {
+        const unsigned char b0 = static_cast<unsigned char>(buf[i]);
+        if (b0 < 0x80) {
+            ++i;
+            continue;
+        }
+        size_t need = 0;
+        if (b0 >= 0xC2 && b0 <= 0xDF) need = 2;
+        else if (b0 >= 0xE0 && b0 <= 0xEF) need = 3;
+        else if (b0 >= 0xF0 && b0 <= 0xF4) need = 4;
+        else {
+            // Invalid lead/continuation byte: emit as-is rather than stalling
+            ++i;
+            continue;
+        }
+        const size_t avail = std::min(need, n - i);
+        bool cont_ok = true;
+        for (size_t k = 1; k < avail; ++k) {
+            if ((static_cast<unsigned char>(buf[i + k]) & 0xC0) != 0x80) {
+                cont_ok = false;
+                break;
+            }
+        }
+        if (!cont_ok) {
+            ++i;
+            continue;
+        }
+        if (avail < need) {
+            // Valid incomplete UTF-8 sequence at end of buffer: wait for next token
+            break;
+        }
+        i += need;
+    }
+    if (i == 0) return {};
+    std::string ready = buf.substr(0, i);
+    buf.erase(0, i);
+    return ready;
+}
+
 struct TekkenStreamParser {
     enum class State { Content, Thinking, ToolName, ToolCallId, ToolArgs };
     State state = State::Content;
     ParsedOutput out;
     int saw_call_id_tokens = 0;
+    std::string pending_reasoning_utf8;
+    std::string pending_content_utf8;
 
-    // Feed 1 generated token ID. Writes incremental text delta into delta_reasoning / delta_content.
+    void flush(std::string & delta_reasoning, std::string & delta_content) {
+        delta_reasoning.clear();
+        delta_content.clear();
+        if (!pending_reasoning_utf8.empty()) {
+            delta_reasoning = std::move(pending_reasoning_utf8);
+            pending_reasoning_utf8.clear();
+        }
+        if (!pending_content_utf8.empty()) {
+            delta_content = std::move(pending_content_utf8);
+            pending_content_utf8.clear();
+        }
+    }
+
+    // Feed 1 generated token ID. Writes complete UTF-8 incremental text delta into delta_reasoning / delta_content.
     void feed(int32_t id, const TekkenTokenizer & tok,
               std::string & delta_reasoning, std::string & delta_content) {
         delta_reasoning.clear();
         delta_content.clear();
 
         if (id == TekkenTokenizer::ID_THINK) {
+            flush(delta_reasoning, delta_content);
             state = State::Thinking;
             return;
         }
         if (id == TekkenTokenizer::ID_THINK_END) {
+            flush(delta_reasoning, delta_content);
             state = State::Content;
             return;
         }
         if (id == TekkenTokenizer::ID_TOOL_CALLS) {
+            flush(delta_reasoning, delta_content);
             ChatMessage::ToolCall tc;
             tc.id = make_call_id();
             out.tool_calls.push_back(std::move(tc));
@@ -267,6 +344,7 @@ struct TekkenStreamParser {
             return;
         }
         if (id == TekkenTokenizer::ID_EOS || tok.is_control(id)) {
+            if (id == TekkenTokenizer::ID_EOS) flush(delta_reasoning, delta_content);
             return;
         }
 
@@ -274,11 +352,13 @@ struct TekkenStreamParser {
         switch (state) {
             case State::Thinking:
                 out.reasoning += piece;
-                delta_reasoning = piece;
+                pending_reasoning_utf8 += piece;
+                delta_reasoning = extract_complete_utf8(pending_reasoning_utf8);
                 break;
             case State::Content:
                 out.content += piece;
-                delta_content = piece;
+                pending_content_utf8 += piece;
+                delta_content = extract_complete_utf8(pending_content_utf8);
                 break;
             case State::ToolName:
                 if (!out.tool_calls.empty()) out.tool_calls.back().name += piece;
@@ -472,7 +552,21 @@ bool run_chat_codec_self_test(const TekkenTokenizer & tok) {
                 dirty[2].name == "read" && dirty[2].id.size() == 9 &&
                 dirty[3].name == "read_file");
 
-    std::printf("  [%s] Tekken v15 chat codec self-test (reasoning + [TOOL_CALLS]/[CALL_ID]/[ARGS] + call_id recovery)\n",
+    // Verify UTF-8 streaming boundary buffering (e.g. multi-byte Japanese kanji '緒' split across BPE tokens)
+    {
+        std::string buf;
+        std::string streamed;
+        // '一' (E4 B8 80) + '緒' (E7 B7 92) split as [E4 B8 80 E7 B7] + [92 E3 81 AB] ('に')
+        buf += std::string("\xE4\xB8\x80\xE7\xB7", 5);
+        std::string d1 = extract_complete_utf8(buf);
+        buf += std::string("\x92\xE3\x81\xAB", 4);
+        std::string d2 = extract_complete_utf8(buf);
+        streamed = d1 + d2;
+        ok = ok && (d1 == "\xE4\xB8\x80" && d2 == "\xE7\xB7\x92\xE3\x81\xAB" &&
+                    buf.empty() && streamed == "\xE4\xB8\x80\xE7\xB7\x92\xE3\x81\xAB");
+    }
+
+    std::printf("  [%s] Tekken v15 chat codec self-test (reasoning + [TOOL_CALLS]/[CALL_ID]/[ARGS] + call_id recovery + UTF-8 stream)\n",
                 ok ? "PASS" : "FAIL");
     return ok;
 }
@@ -583,9 +677,22 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
             continue;
         }
 
-        // /health is auth-exempt
+        // /health and built-in Web UI (/, /index.html, /favicon.ico) are auth-exempt
         if (req.method == "GET" && req.path == "/health") {
             send_http_json(cli_fd, 200, "OK", "{\"status\":\"ok\"}");
+            ::close(cli_fd);
+            continue;
+        }
+        if (req.method == "GET" && (req.path == "/" || req.path == "/index.html")) {
+            send_http_html(cli_fd, kWebUiHtml, kWebUiHtmlSize);
+            ::close(cli_fd);
+            continue;
+        }
+        if (req.method == "GET" && req.path == "/favicon.ico") {
+            const char * no_content =
+                "HTTP/1.1 204 No Content\r\n"
+                "Connection: close\r\n\r\n";
+            send_all(cli_fd, no_content, std::strlen(no_content));
             ::close(cli_fd);
             continue;
         }
@@ -839,6 +946,29 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
             std::fflush(stdout);
 
             if (stream) {
+                std::string fdr, fdc;
+                parser.flush(fdr, fdc);
+                if (!fdr.empty() || !fdc.empty()) {
+                    Json delta = Json::object();
+                    if (!fdr.empty()) {
+                        delta.set("reasoning", fdr);
+                        delta.set("reasoning_content", fdr);
+                    }
+                    if (!fdc.empty()) delta.set("content", fdc);
+                    Json ch = Json::object();
+                    ch.set("index", 0);
+                    ch.set("delta", std::move(delta));
+                    ch.set("finish_reason", nullptr);
+                    Json choices = Json::array();
+                    choices.push_back(std::move(ch));
+                    Json chunk = Json::object();
+                    chunk.set("id", comp_id);
+                    chunk.set("object", "chat.completion.chunk");
+                    chunk.set("created", created_ts);
+                    chunk.set("model", cfg.model_name);
+                    chunk.set("choices", std::move(choices));
+                    send_str(cli_fd, "data: " + chunk.dump() + "\n\n");
+                }
                 if (!parser.out.tool_calls.empty()) {
                     Json delta = Json::object();
                     delta.set("tool_calls", tool_calls_to_json(parser.out.tool_calls));
