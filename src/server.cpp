@@ -172,8 +172,13 @@ std::vector<ChatMessage> parse_chat_messages(const Json & req) {
         if (auto * r = item.find("role"); r && r->is_string()) m.role = r->as_string();
         if (m.role.empty()) continue;
         m.content = extract_content(item.find("content"));
-        if (auto * rc = item.find("reasoning_content"); rc && rc->is_string()) m.reasoning = rc->as_string();
-        else if (auto * rs = item.find("reasoning"); rs && rs->is_string()) m.reasoning = rs->as_string();
+        if (auto * rc = item.find("reasoning_content"); rc && rc->is_string()) {
+            m.reasoning = rc->as_string();
+            m.has_reasoning = true;
+        } else if (auto * rs = item.find("reasoning"); rs && rs->is_string()) {
+            m.reasoning = rs->as_string();
+            m.has_reasoning = true;
+        }
         if (auto * tcid = item.find("tool_call_id"); tcid && tcid->is_string()) m.tool_call_id = tcid->as_string();
         if (auto * tcs = item.find("tool_calls"); tcs && tcs->is_array()) {
             for (const auto & tc_item : tcs->as_array()) {
@@ -744,7 +749,12 @@ int run_http_server(Engine & engine, const TekkenTokenizer & tokenizer, const Se
             }
             if (auto * rf = jreq.find("response_format"); rf && rf->is_object()) {
                 if (auto * js = rf->find("json_schema"); js && js->is_object()) {
-                    fopts.json_schema_json = js->dump();
+                    // OpenAI wraps the JSON schema as {"name": ..., "schema": {...}}; mistral_common expects the inner schema.
+                    if (auto * inner = js->find("schema"); inner && inner->is_object()) {
+                        fopts.json_schema_json = inner->dump();
+                    } else {
+                        fopts.json_schema_json = js->dump();
+                    }
                 }
             }
 

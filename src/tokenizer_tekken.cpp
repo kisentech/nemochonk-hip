@@ -1,4 +1,5 @@
 #include "nemochonk/tokenizer_tekken.hpp"
+#include "tekken_unicode_table.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -92,48 +93,31 @@ enum CharClass : uint8_t {
 };
 
 CharClass classify_cp(uint32_t cp) {
-    if (cp == '\r' || cp == '\n') return CC_NL;
-    if (cp == ' ' || cp == '\t' || cp == '\v' || cp == '\f' ||
-        cp == 0x00A0 || cp == 0x1680 || (cp >= 0x2000 && cp <= 0x200A) ||
-        cp == 0x2028 || cp == 0x2029 || cp == 0x202F || cp == 0x205F || cp == 0x3000) {
-        return CC_WS;
+    // ASCII fast path
+    if (cp < 0x80) {
+        if (cp == '\r' || cp == '\n') return CC_NL;
+        if (cp == ' ' || cp == '\t' || cp == '\v' || cp == '\f') return CC_WS;
+        if (cp >= '0' && cp <= '9') return CC_NUM;
+        if (cp >= 'A' && cp <= 'Z') return CC_LU_LT;
+        if (cp >= 'a' && cp <= 'z') return CC_LL;
+        return CC_OTHER;
     }
-    if (cp >= '0' && cp <= '9') return CC_NUM;
-    if (cp >= 'A' && cp <= 'Z') return CC_LU_LT;
-    if (cp >= 'a' && cp <= 'z') return CC_LL;
-    if (cp < 0x80) return CC_OTHER;
 
-    // Combining marks (\p{M})
-    if ((cp >= 0x0300 && cp <= 0x036F) || (cp >= 0x1AB0 && cp <= 0x1AFF) ||
-        (cp >= 0x1DC0 && cp <= 0x1DFF) || (cp >= 0x20D0 && cp <= 0x20FF) ||
-        (cp >= 0xFE20 && cp <= 0xFE2F) || cp == 0x3099 || cp == 0x309A) {
-        return CC_MARK;
-    }
-    // Latin-1 Supplement letters
-    if ((cp >= 0x00C0 && cp <= 0x00D6) || (cp >= 0x00D8 && cp <= 0x00DE)) return CC_LU_LT;
-    if ((cp >= 0x00DF && cp <= 0x00F6) || (cp >= 0x00F8 && cp <= 0x00FF)) return CC_LL;
-    // Latin Extended-A/B (alternating upper/lower mostly)
-    if (cp >= 0x0100 && cp <= 0x017F) {
-        return ((cp & 1) == 0) ? CC_LU_LT : CC_LL;
-    }
-    // Greek & Coptic
-    if (cp >= 0x0391 && cp <= 0x03AB) return CC_LU_LT;
-    if (cp >= 0x03B1 && cp <= 0x03CE) return CC_LL;
-    // Cyrillic
-    if (cp >= 0x0410 && cp <= 0x042F) return CC_LU_LT;
-    if (cp >= 0x0430 && cp <= 0x044F) return CC_LL;
-    // Fullwidth digits
-    if (cp >= 0xFF10 && cp <= 0xFF19) return CC_NUM;
-    if (cp >= 0xFF21 && cp <= 0xFF3A) return CC_LU_LT;
-    if (cp >= 0xFF41 && cp <= 0xFF5A) return CC_LL;
-    // CJK, Hiragana, Katakana, Hangul, Arabic, Devanagari, Thai, etc. -> Lo/Lm
-    if ((cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x309D && cp <= 0x309F) ||
-        (cp >= 0x30A1 && cp <= 0x30FA) || (cp >= 0x30FC && cp <= 0x30FF) ||
-        (cp >= 0x3400 && cp <= 0x4DBF) || (cp >= 0x4E00 && cp <= 0x9FFF) ||
-        (cp >= 0xAC00 && cp <= 0xD7AF) || (cp >= 0xF900 && cp <= 0xFAFF) ||
-        (cp >= 0xFF66 && cp <= 0xFF9F) || (cp >= 0x0590 && cp <= 0x06FF) ||
-        (cp >= 0x0900 && cp <= 0x0E7F) || (cp >= 0x20000 && cp <= 0x2A6DF)) {
-        return CC_LM_LO;
+    // Binary search generated Unicode 16.0 / tiktoken category table
+    size_t lo = 0;
+    size_t hi = sizeof(detail::kTekkenUnicodeRanges) / sizeof(detail::kTekkenUnicodeRanges[0]);
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const auto & r = detail::kTekkenUnicodeRanges[mid];
+        if (cp < r.lo) {
+            hi = mid;
+        } else if (cp > r.hi) {
+            lo = mid + 1;
+        } else {
+            if (r.kind == 8) return ((cp - r.lo) & 1u) == 0 ? CC_LU_LT : CC_LL;
+            if (r.kind == 9) return ((cp - r.lo) & 1u) == 0 ? CC_LL : CC_LU_LT;
+            return static_cast<CharClass>(r.kind);
+        }
     }
     return CC_OTHER;
 }
@@ -560,71 +544,129 @@ std::vector<int32_t> TekkenTokenizer::format_chat(const std::vector<ChatMessage>
 
     out.push_back(ID_BOS);
 
-    // 1. Optional system prompt (merge leading system messages)
-    std::string sys_text;
-    for (const auto & m : messages) {
-        if (m.role == "system") {
-            if (!sys_text.empty()) sys_text += "\n";
-            sys_text += m.content;
+    // 1. Normalize [AVAILABLE_TOOLS] to match mistral_common:
+    //    - drop function.strict
+    //    - default missing/null description to "" and parameters to {}
+    //    - key order: type, function{name, description, parameters}
+    //    - python json.dumps(..., ensure_ascii=False) spacing (": ", ", ")
+    std::string tools_str;
+    if (!opts.tools_json.empty()) {
+        Json parsed_tools;
+        if (Json::parse(opts.tools_json, parsed_tools) && parsed_tools.is_array()) {
+            Json norm_tools = Json::array();
+            for (const auto & t : parsed_tools.as_array()) {
+                if (!t.is_object()) {
+                    norm_tools.push_back(t);
+                    continue;
+                }
+                Json nt = Json::object();
+                if (auto * ty = t.find("type"); ty && ty->is_string()) {
+                    nt.set("type", *ty);
+                } else {
+                    nt.set("type", "function");
+                }
+                if (auto * fn = t.find("function"); fn && fn->is_object()) {
+                    Json nfn = Json::object();
+                    if (auto * nm = fn->find("name")) nfn.set("name", *nm);
+                    if (auto * desc = fn->find("description"); desc && !desc->is_null()) {
+                        nfn.set("description", *desc);
+                    } else {
+                        nfn.set("description", "");
+                    }
+                    if (auto * params = fn->find("parameters"); params && !params->is_null()) {
+                        nfn.set("parameters", *params);
+                    } else {
+                        nfn.set("parameters", Json::object());
+                    }
+                    for (const auto & kv : fn->as_object()) {
+                        if (kv.first == "name" || kv.first == "description" ||
+                            kv.first == "parameters" || kv.first == "strict") {
+                            continue;
+                        }
+                        nfn.set(kv.first, kv.second);
+                    }
+                    nt.set("function", std::move(nfn));
+                }
+                norm_tools.push_back(std::move(nt));
+            }
+            tools_str = norm_tools.dump_spaced();
+        } else {
+            tools_str = opts.tools_json;
         }
     }
-    if (!sys_text.empty()) {
-        out.push_back(ID_SYSTEM_PROMPT);
-        append_text(sys_text);
-        out.push_back(ID_SYSTEM_PROMPT_END);
-    }
 
-    // 2. Optional tools
-    if (!opts.tools_json.empty()) {
-        out.push_back(ID_AVAILABLE_TOOLS);
-        append_text(opts.tools_json);
-        out.push_back(ID_AVAILABLE_TOOLS_END);
-    }
-
-    // 3. Build [MODEL_SETTINGS] JSON (placed immediately before first user [INST])
+    // 2. Build [MODEL_SETTINGS] JSON (top-level keys sorted alphabetically, inner json_schema untouched,
+    //    python json.dumps(..., ensure_ascii=False) spacing). Emitted right before the first user [INST].
     std::string settings_json;
     if (!opts.reasoning_effort.empty() || !opts.json_schema_json.empty()) {
         Json s = Json::object();
-        if (!opts.reasoning_effort.empty()) {
-            s.set("reasoning_effort", opts.reasoning_effort);
-        }
+        // Top-level alphabetical order: "json_schema" < "reasoning_effort"
         if (!opts.json_schema_json.empty()) {
             Json schema_val;
             if (Json::parse(opts.json_schema_json, schema_val)) {
                 s.set("json_schema", std::move(schema_val));
             }
         }
-        settings_json = s.dump();
+        if (!opts.reasoning_effort.empty()) {
+            s.set("reasoning_effort", opts.reasoning_effort);
+        }
+        settings_json = s.dump_spaced();
     }
 
-    bool emitted_settings = false;
+    bool emitted_first_user_meta = false;
     for (const auto & m : messages) {
-        if (m.role == "system") continue;
-        if (m.role == "user") {
-            if (!emitted_settings && !settings_json.empty()) {
-                out.push_back(ID_MODEL_SETTINGS);
-                append_text(settings_json);
-                out.push_back(ID_MODEL_SETTINGS_END);
-                emitted_settings = true;
+        if (m.role == "system" || m.role == "developer") {
+            // mistral_common V15 emits each system/developer message separately as [SYSTEM_PROMPT]...[/SYSTEM_PROMPT].
+            out.push_back(ID_SYSTEM_PROMPT);
+            append_text(m.content);
+            out.push_back(ID_SYSTEM_PROMPT_END);
+        } else if (m.role == "user") {
+            if (!emitted_first_user_meta) {
+                if (!tools_str.empty()) {
+                    out.push_back(ID_AVAILABLE_TOOLS);
+                    append_text(tools_str);
+                    out.push_back(ID_AVAILABLE_TOOLS_END);
+                }
+                if (!settings_json.empty()) {
+                    out.push_back(ID_MODEL_SETTINGS);
+                    append_text(settings_json);
+                    out.push_back(ID_MODEL_SETTINGS_END);
+                }
+                emitted_first_user_meta = true;
             }
             out.push_back(ID_INST);
             append_text(m.content);
             out.push_back(ID_INST_END);
         } else if (m.role == "assistant") {
-            if (!m.reasoning.empty()) {
+            const bool emit_think = m.has_reasoning || !m.reasoning.empty();
+            if (emit_think) {
                 out.push_back(ID_THINK);
                 append_text(m.reasoning);
                 out.push_back(ID_THINK_END);
             }
             if (!m.content.empty()) {
-                append_text(m.content);
+                if (!emit_think) {
+                    // mistral_common InstructTokenizerV2 calls content.rstrip(" ") for plain string assistant content.
+                    size_t end = m.content.size();
+                    while (end > 0 && m.content[end - 1] == ' ') --end;
+                    if (end > 0) append_text(m.content.substr(0, end));
+                } else {
+                    // When reasoning is present, OpenAI messages become [ThinkChunk, TextChunk], which are not rstripped.
+                    append_text(m.content);
+                }
             }
             for (const auto & tc : m.tool_calls) {
                 // Tekken v15 (InstructTokenizerV15 / V13): call_id is NOT tokenized in tool calls.
                 out.push_back(ID_TOOL_CALLS);
                 append_text(tc.name);
                 out.push_back(ID_ARGS);
-                append_text(tc.arguments_json);
+                Json args_val;
+                if (Json::parse(tc.arguments_json, args_val)) {
+                    append_text(args_val.dump_spaced());
+                } else {
+                    // Matches mistral_common _parse_json_content fallback: raw string passed to json.dumps
+                    append_text(Json(tc.arguments_json).dump_spaced());
+                }
             }
             out.push_back(ID_EOS);
         } else if (m.role == "tool") {
