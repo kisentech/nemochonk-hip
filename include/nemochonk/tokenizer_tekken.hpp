@@ -10,9 +10,10 @@
 namespace nemochonk {
 
 struct ChatMessage {
-    std::string role;          // "system", "user", "assistant", "tool"
+    std::string role;          // "system", "developer", "user", "assistant", "tool"
     std::string content;
     std::string reasoning;     // optional assistant reasoning
+    bool        has_reasoning = false; // true when reasoning / reasoning_content key was explicitly provided (even if "")
     std::string tool_call_id;  // for role == "tool"
     std::string tool_name;     // optional
     struct ToolCall {
